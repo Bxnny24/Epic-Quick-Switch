@@ -10,6 +10,7 @@
 //! token in plaintext — this store never weakens the machine's posture.
 //! The blob must NEVER be logged; `EpicAccount`'s `Debug` impl redacts it.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -290,19 +291,33 @@ impl AccountStore {
     /// user rename (`display_name_is_custom`) is never overwritten. Unlike
     /// `upsert_session` it touches neither the token nor `saved_at` — the
     /// switch uses it to keep the target's name fresh without re-capturing.
-    pub fn refresh_log_name(&mut self, account_id: &str, log_name: Option<String>) {
+    /// Returns `true` only if the name actually changed.
+    pub fn refresh_log_name(&mut self, account_id: &str, log_name: Option<String>) -> bool {
         let Some(name) = log_name else {
-            return;
+            return false;
         };
-        if let Some(account) = self
+        let Some(account) = self
             .accounts
             .iter_mut()
             .find(|a| a.account_id.eq_ignore_ascii_case(account_id))
-        {
-            if !account.display_name_is_custom {
-                account.display_name = name;
-            }
+        else {
+            return false;
+        };
+        if account.display_name_is_custom || account.display_name == name {
+            return false;
         }
+        account.display_name = name;
+        true
+    }
+
+    /// [`Self::refresh_log_name`] for every `ID → name` pair; IDs that are not
+    /// saved accounts are ignored. `true` means the store needs saving.
+    pub fn refresh_log_names(&mut self, names: &HashMap<String, String>) -> bool {
+        let mut changed = false;
+        for (account_id, name) in names {
+            changed |= self.refresh_log_name(account_id, Some(name.clone()));
+        }
+        changed
     }
 
     pub fn mark_stale(&mut self, account_id: &str) {
@@ -556,6 +571,42 @@ mod tests {
 
         // An unknown account is a silent no-op.
         store.refresh_log_name("zzz", Some("X".into()));
+    }
+
+    #[test]
+    fn refresh_log_names_reports_only_real_changes() {
+        let (_dir, mut store) = temp_store();
+        store.upsert_session("ABC", "one".into(), None);
+        store.upsert_session("def", "two".into(), Some("OldName".into()));
+        store.upsert_session("ghi", "three".into(), Some("LogName".into()));
+        store.accounts[2].display_name = "MyName".into();
+        store.accounts[2].display_name_is_custom = true;
+        let saved_at = store.get("def").unwrap().saved_at;
+
+        // Log names are keyed by lowercased id; "zzz" is not a saved account.
+        let names: HashMap<String, String> = [
+            ("abc", "LateName"),
+            ("def", "NewName"),
+            ("ghi", "LogName"),
+            ("zzz", "Stranger"),
+        ]
+        .into_iter()
+        .map(|(id, name)| (id.to_string(), name.to_string()))
+        .collect();
+
+        assert!(store.refresh_log_names(&names));
+        // A generated name is filled in, an Epic rename is picked up, a name
+        // the user chose stays, and unknown ids add nothing.
+        assert_eq!(store.get("abc").unwrap().display_name, "LateName");
+        assert_eq!(store.get("def").unwrap().display_name, "NewName");
+        assert_eq!(store.get("ghi").unwrap().display_name, "MyName");
+        assert_eq!(store.accounts().len(), 3);
+        assert_eq!(store.get("def").unwrap().remember_me_data, "two");
+        assert_eq!(store.get("def").unwrap().saved_at, saved_at);
+
+        // Nothing new: the caller must not rewrite the store.
+        assert!(!store.refresh_log_names(&names));
+        assert!(!store.refresh_log_names(&HashMap::new()));
     }
 
     #[test]

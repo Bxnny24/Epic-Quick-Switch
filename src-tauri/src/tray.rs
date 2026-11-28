@@ -21,6 +21,9 @@ const TRAY_ICON_SIZE: u32 = 32;
 const MENU_ICON_SIZE: u32 = 18;
 /// How often to poll for session changes made outside this app.
 const WATCH_INTERVAL: Duration = Duration::from_secs(3);
+/// How often to check the launcher log for new display names. Much slower than
+/// the session watcher: the log changes all the time and a scan reads all logs.
+const NAME_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 /// How often, and how many times, to confirm after startup that the tray icon
 /// really reached the notification area (see `start_registration_guard`).
 const REGISTRATION_CHECKS: u32 = 5;
@@ -330,6 +333,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     app.on_menu_event(|app, event| handle_menu_event(app, event.id().as_ref()));
     create_tray(app)?;
     start_session_watcher(app);
+    start_name_watcher(app);
     start_registration_guard(app);
     Ok(())
 }
@@ -413,6 +417,31 @@ fn start_session_watcher(app: &AppHandle) {
                     let _ = app.run_on_main_thread(move || refresh(&handle));
                 }
             }
+        }
+    });
+}
+
+/// Pick up display names that appear in the launcher logs while the app runs:
+/// a first game launch replaces the "Account <id>" fallback, a later one
+/// carries an Epic rename. Separate from the session watcher on purpose — the
+/// launcher writes its log constantly, so putting the log into the watch key
+/// would keep re-arming the quiet-tick debounce of the auto-capture. Runs
+/// regardless of the auto-capture setting: it never touches a token.
+fn start_name_watcher(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // `None` = not scanned yet, so the first round runs right at startup.
+        let mut scanned = None;
+        loop {
+            let stamp = epic::logs::current_log_stamp();
+            if scanned != Some(stamp) && !SWITCH_IN_PROGRESS.load(Ordering::SeqCst) {
+                scanned = Some(stamp);
+                if epic::accounts::refresh_names(&app) {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || refresh(&handle));
+                }
+            }
+            std::thread::sleep(NAME_REFRESH_INTERVAL);
         }
     });
 }

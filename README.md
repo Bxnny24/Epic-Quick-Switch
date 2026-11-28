@@ -62,7 +62,9 @@ window to open.
   re-snapshots the account you're switching *away from* on every switch, which
   keeps tokens fresh automatically.
 - Account **names** come from the launcher's logs and are only available after a
-  game was started once; until then the account shows as `Account <id>`.
+  game was started once; until then the account shows as `Account <id>`. While
+  the app is running it picks the name up shortly after that game start, and the
+  same way it follows a changed Epic display name.
 - **Security:** the saved session tokens are stored in
   `%AppData%\epic-quick-switch\accounts.json`, encrypted with Windows DPAPI so
   they are only readable by your Windows user on this machine. (Epic's own
