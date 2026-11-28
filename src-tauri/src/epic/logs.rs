@@ -6,9 +6,14 @@
 //! they exist only if a game was launched, and logs rotate away. Callers must
 //! be able to fall back to the account ID.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::epic::paths;
+
+/// The log the running launcher writes to; older ones are renamed backups.
+const CURRENT_LOG: &str = "EpicGamesLauncher.log";
 
 /// An account identity as found in a launcher log line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,22 +24,42 @@ pub struct LogIdentity {
 
 /// The username logged for a specific account ID, newest occurrence first.
 pub fn username_for(account_id: &str) -> Option<String> {
-    let dir = paths::logs_dir()?;
-    for file in log_files_newest_first(&dir) {
+    latest_names().remove(&account_id.to_ascii_lowercase())
+}
+
+/// Every account the launcher logs name: lowercased ID → newest username.
+pub fn latest_names() -> HashMap<String, String> {
+    paths::logs_dir()
+        .map(|dir| names_in_dir(&dir))
+        .unwrap_or_default()
+}
+
+/// Cheap change detector for the live log: its modification time and size.
+pub fn current_log_stamp() -> Option<(SystemTime, u64)> {
+    stamp_in_dir(&paths::logs_dir()?)
+}
+
+fn names_in_dir(dir: &Path) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    // Newest file first and each file bottom-up, so the first name seen for an
+    // ID is its latest one — after an Epic rename the new name wins.
+    for file in log_files_newest_first(dir) {
         let Ok(bytes) = std::fs::read(&file) else {
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
-        let found = text
-            .lines()
-            .rev()
-            .filter_map(extract_identity)
-            .find(|i| i.account_id.eq_ignore_ascii_case(account_id));
-        if let Some(identity) = found {
-            return Some(identity.username);
+        for identity in text.lines().rev().filter_map(extract_identity) {
+            names
+                .entry(identity.account_id.to_ascii_lowercase())
+                .or_insert(identity.username);
         }
     }
-    None
+    names
+}
+
+fn stamp_in_dir(dir: &Path) -> Option<(SystemTime, u64)> {
+    let metadata = std::fs::metadata(dir.join(CURRENT_LOG)).ok()?;
+    Some((metadata.modified().ok()?, metadata.len()))
 }
 
 /// All `*EpicGamesLauncher*.log` files in `dir`, newest modified first.
@@ -122,6 +147,66 @@ mod tests {
         let line = r#"-epicusername="Bënny Ümläut" -epicuserid=ff00aa11bb22cc33dd44ee55ff667788"#;
         let identity = extract_identity(line).expect("identity");
         assert_eq!(identity.username, "Bënny Ümläut");
+    }
+
+    /// A launch line for `names_in_dir` tests.
+    fn launch_line(name: &str, id: &str) -> String {
+        format!(r#"-epicapp=Sugar -epicusername="{name}" -epicuserid={id} -epiclocale=de"#)
+    }
+
+    #[test]
+    fn later_line_wins_within_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = format!(
+            "{}\n{}\n",
+            launch_line("Before", "abc1"),
+            launch_line("After", "abc1")
+        );
+        std::fs::write(dir.path().join("EpicGamesLauncher.log"), log).expect("write");
+
+        let names = names_in_dir(dir.path());
+        assert_eq!(names.get("abc1").map(String::as_str), Some("After"));
+    }
+
+    /// The rename case: the account changed its Epic name, so the old and the
+    /// new name are both on disk. The newer log must win, while an account that
+    /// only appears in the older log is still found.
+    #[test]
+    fn newer_log_file_wins_after_a_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = dir.path().join("EpicGamesLauncher-backup-old.log");
+        let new = dir.path().join("EpicGamesLauncher.log");
+        let old_log = format!(
+            "{}\n{}\n",
+            launch_line("OldName", "abc1"),
+            launch_line("OnlyInOldLog", "def2")
+        );
+        std::fs::write(&old, old_log).expect("write");
+        std::fs::write(&new, launch_line("NewName", "ABC1")).expect("write");
+        filetime_set(
+            &old,
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+        );
+
+        let names = names_in_dir(dir.path());
+        assert_eq!(names.len(), 2, "ids are matched case-insensitively");
+        assert_eq!(names.get("abc1").map(String::as_str), Some("NewName"));
+        assert_eq!(names.get("def2").map(String::as_str), Some("OnlyInOldLog"));
+    }
+
+    #[test]
+    fn log_stamp_changes_when_the_current_log_grows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(stamp_in_dir(dir.path()), None, "no log yet");
+
+        let log = dir.path().join("EpicGamesLauncher.log");
+        std::fs::write(&log, "a").expect("write");
+        let first = stamp_in_dir(dir.path());
+        assert!(first.is_some());
+        assert_eq!(stamp_in_dir(dir.path()), first, "stable while untouched");
+
+        std::fs::write(&log, "ab").expect("write");
+        assert_ne!(stamp_in_dir(dir.path()), first);
     }
 
     #[test]
