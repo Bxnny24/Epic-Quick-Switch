@@ -9,7 +9,8 @@
 //!   3. Write the target account's `[RememberMe]` token into the ini and its
 //!      `AccountId` into the registry.
 //!   4. Relaunch the launcher in the foreground (no `-silent`); it logs in
-//!      with the restored token, no password prompt.
+//!      with the restored token, no password prompt. If it was started via a
+//!      Steam shortcut, it is relaunched through Steam (`steam::`).
 //!
 //! Saving (`save_current`) does NOT kill the launcher: reads are safe while
 //! it runs, and the on-disk token is current from the moment of login.
@@ -24,7 +25,7 @@ use sysinfo::System;
 use tauri::AppHandle;
 
 use crate::epic::accounts::SessionState;
-use crate::epic::{accounts, ini, logs, paths, registry, store};
+use crate::epic::{accounts, ini, logs, paths, registry, steam, store};
 
 /// How long to wait for the launcher to disappear after the force-kill. Epic
 /// tears down several helper processes, so this is longer than Steam's.
@@ -32,6 +33,9 @@ const KILL_CONFIRM_TIMEOUT: Duration = Duration::from_secs(8);
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
 /// Grace period after the kill so file handles and the final ini flush settle.
 const SETTLE_DELAY: Duration = Duration::from_millis(500);
+/// How long to wait for Steam to bring the launcher up before falling back to
+/// a direct start.
+const STEAM_LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// `CREATE_NO_WINDOW`: stops console helpers (tasklist/taskkill) from flashing.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -246,6 +250,10 @@ pub fn switch_account(app: &AppHandle, account_id: &str) -> Result<SwitchOutcome
     let exe = paths::launcher_exe().ok_or(SwitchError::LauncherNotFound)?;
     let location = paths::resolve_ini().map_err(|_| SwitchError::ConfigNotFound)?;
 
+    // Was the launcher started through Steam (a Non-Steam shortcut)? Must be
+    // read BEFORE the kill — the evidence lives in the running process.
+    let steam_launch = steam::detect_launch();
+
     // Fail closed: if we cannot tell whether the launcher is running, abort
     // rather than skip the kill and let a live launcher clobber our write.
     if is_launcher_running().map_err(SwitchError::CheckFailed)? {
@@ -307,9 +315,10 @@ pub fn switch_account(app: &AppHandle, account_id: &str) -> Result<SwitchOutcome
     // tray) is what makes the window open; CREATE_NO_WINDOW from
     // `silent_command` only suppresses a console window and is ignored for the
     // launcher's GUI process, so it does not hide the window.
-    silent_command(&exe)
-        .spawn()
-        .map_err(|e| SwitchError::Relaunch(e.to_string()))?;
+    //
+    // If the launcher came from Steam it is restarted the same way, so Steam
+    // again tracks it as running (overlay, Steam Input, playtime).
+    relaunch_launcher(&exe, steam_launch).map_err(SwitchError::Relaunch)?;
 
     // Capture the display name at switch time from the target's OWN log
     // identity (looked up by account ID, so never the outgoing account's
@@ -350,6 +359,52 @@ fn write_session(path: &std::path::Path, data: &str) -> Result<(), String> {
     };
     ini::write_remember_me(&mut file, true, data);
     ini::save(path, &file)
+}
+
+/// Start the launcher: through Steam when it was started that way before the
+/// switch, otherwise (or if Steam does not bring it up) directly.
+fn relaunch_launcher(exe: &Path, via_steam: Option<steam::SteamLaunch>) -> Result<(), String> {
+    if let Some(launch) = via_steam {
+        if relaunch_via_steam(launch) {
+            return Ok(());
+        }
+    }
+    silent_command(exe)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// Ask Steam to run the shortcut and wait for the launcher to appear. Returns
+/// `false` (caller falls back to a direct start) when Steam is not running, the
+/// request could not be sent, or the launcher did not come up in time — e.g.
+/// Steam still considered the shortcut running right after the force-kill and
+/// swallowed the request. A late duplicate start is harmless: the launcher is
+/// single-instance.
+fn relaunch_via_steam(launch: steam::SteamLaunch) -> bool {
+    // Never cold-start Steam just to relaunch the launcher.
+    if !steam::is_running() {
+        return false;
+    }
+    let Some(steam_exe) = steam::steam_exe() else {
+        return false;
+    };
+    if silent_command(&steam_exe)
+        .arg(steam::run_url(launch))
+        .spawn()
+        .is_err()
+    {
+        return false;
+    }
+
+    let start = Instant::now();
+    while start.elapsed() < STEAM_LAUNCH_TIMEOUT {
+        if is_launcher_running().unwrap_or(false) {
+            return true;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+    false
 }
 
 /// Build a `Command` that never pops up a console window.

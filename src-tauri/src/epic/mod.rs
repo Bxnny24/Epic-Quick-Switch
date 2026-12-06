@@ -11,6 +11,7 @@ pub mod ini;
 pub mod logs;
 pub mod paths;
 pub mod registry;
+pub mod steam;
 pub mod store;
 pub mod switch;
 
