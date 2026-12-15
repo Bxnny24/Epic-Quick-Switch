@@ -76,20 +76,23 @@ pub fn open() -> Option<V2<WinCredentials>> {
     Some(V2 { auth_dir, credentials: WinCredentials })
 }
 
-/// Modification stamp of the session files for the tray watcher.
+/// Modification stamp of all three session parts for the tray watcher. It has
+/// to cover the credential too: the watcher only captures once the stamp rests,
+/// and a login that is half written would file one account's token under another.
 pub fn stamp() -> String {
     let Some(dir) = paths::v2_auth_dir() else {
         return String::new();
     };
-    [AUTH_FILE, ACCESS_FILE]
-        .iter()
-        .map(|file| {
-            std::fs::metadata(dir.join(file))
-                .map(|m| format!("{:?}/{}", m.modified().ok(), m.len()))
-                .unwrap_or_default()
-        })
-        .collect::<Vec<_>>()
-        .join("|")
+    let file_stamp = |file: &str| {
+        std::fs::metadata(dir.join(file))
+            .map(|m| format!("{:?}/{}", m.modified().ok(), m.len()))
+            .unwrap_or_default()
+    };
+    let credential_stamp = match WinCredentials.load() {
+        Ok(Some((_, last_written))) => format!("{last_written:?}"),
+        _ => String::new(),
+    };
+    format!("{}|{}|{credential_stamp}", file_stamp(AUTH_FILE), file_stamp(ACCESS_FILE))
 }
 
 impl<C: CredentialStore> V2<C> {
@@ -314,8 +317,9 @@ unsafe fn from_wide(p: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, len)))
 }
 
-impl CredentialStore for WinCredentials {
-    fn read(&self) -> Result<Option<Credential>, String> {
+impl WinCredentials {
+    /// The credential and the time it was last written (a raw `FILETIME`).
+    fn load(&self) -> Result<Option<(Credential, [u32; 2])>, String> {
         let target = wide(CREDENTIAL_TARGET);
         let mut raw: *mut CredentialW = std::ptr::null_mut();
         // SAFETY: `target` is NUL-terminated; on success `raw` points at a
@@ -344,12 +348,19 @@ impl CredentialStore for WinCredentials {
             };
             // Attributes are not carried over, so do not pretend otherwise.
             let has_attributes = c.attribute_count > 0;
+            let last_written = c.last_written;
             CredFree(raw.cast());
             if has_attributes {
                 return Err("unexpected format of the launcher credential".to_string());
             }
-            Ok(Some(credential))
+            Ok(Some((credential, last_written)))
         }
+    }
+}
+
+impl CredentialStore for WinCredentials {
+    fn read(&self) -> Result<Option<Credential>, String> {
+        Ok(self.load()?.map(|(credential, _)| credential))
     }
 
     fn write(&self, credential: &Credential) -> Result<(), String> {
@@ -549,6 +560,7 @@ pub(crate) mod tests {
     #[ignore]
     fn print_live_v2_session() {
         println!("generation: {:?}, exe: {:?}", paths::generation(), paths::launcher_exe());
+        println!("stamp: {}", stamp());
         match open().map(|v2| v2.read_stable()) {
             None => println!("no v2 launcher data"),
             Some(Err(e)) => println!("unreadable: {e}"),
