@@ -46,7 +46,11 @@ pub struct EpicAccount {
     pub display_name: String,
     #[serde(default)]
     pub display_name_is_custom: bool,
+    /// Session of the old launcher; empty if it was never captured there.
     pub remember_me_data: String,
+    /// Session of the new launcher (a `v2` payload), decrypted in memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_v2: Option<String>,
     pub saved_at: u64,
     #[serde(default)]
     pub last_used: Option<u64>,
@@ -60,6 +64,9 @@ pub struct EpicAccount {
     /// account is re-captured.
     #[serde(skip)]
     undecryptable_raw: Option<String>,
+    /// The same for `session_v2`.
+    #[serde(skip)]
+    undecryptable_raw_v2: Option<String>,
 }
 
 impl fmt::Debug for EpicAccount {
@@ -68,6 +75,7 @@ impl fmt::Debug for EpicAccount {
             .field("account_id", &self.account_id)
             .field("display_name", &self.display_name)
             .field("remember_me_data", &format!("<redacted, len {}>", self.remember_me_data.len()))
+            .field("session_v2", &self.session_v2.as_ref().map(|_| "<redacted>"))
             .field("saved_at", &self.saved_at)
             .field("last_used", &self.last_used)
             .field("stale", &self.stale)
@@ -109,7 +117,7 @@ impl AccountStore {
         Self::load_from(path)
     }
 
-    fn load_from(path: PathBuf) -> AccountStore {
+    pub(crate) fn load_from(path: PathBuf) -> AccountStore {
         let mut store = AccountStore { path, accounts: Vec::new(), removed_ids: Vec::new() };
         let Ok(bytes) = std::fs::read(&store.path) else {
             return store;
@@ -121,6 +129,12 @@ impl AccountStore {
                     .accounts
                     .into_iter()
                     .map(|mut account| {
+                        if let Some(raw) = account.session_v2.take() {
+                            match unwrap_data(&raw) {
+                                Ok(plain) => account.session_v2 = Some(plain),
+                                Err(_) => account.undecryptable_raw_v2 = Some(raw),
+                            }
+                        }
                         match unwrap_data(&account.remember_me_data) {
                             Ok(plain) => account.remember_me_data = plain,
                             Err(_) => {
@@ -131,7 +145,9 @@ impl AccountStore {
                                 // not destroy data that might decrypt fine.
                                 account.undecryptable_raw =
                                     Some(std::mem::take(&mut account.remember_me_data));
-                                account.stale = true;
+                                // A readable new-launcher session is not
+                                // affected by the lost old one.
+                                account.stale |= account.session_v2.is_none();
                             }
                         }
                         account
@@ -173,6 +189,10 @@ impl AccountStore {
                     account.remember_me_data = match account.undecryptable_raw.take() {
                         Some(raw) => raw,
                         None => wrap_data(&account.remember_me_data)?,
+                    };
+                    account.session_v2 = match account.undecryptable_raw_v2.take() {
+                        Some(raw) => Some(raw),
+                        None => account.session_v2.as_deref().map(wrap_data).transpose()?,
                     };
                     Ok(account)
                 })
@@ -218,6 +238,32 @@ impl AccountStore {
         data: String,
         log_name: Option<String>,
     ) -> UpsertOutcome {
+        self.upsert(account_id, log_name, |account| {
+            account.remember_me_data = data;
+            account.undecryptable_raw = None;
+        })
+    }
+
+    /// [`upsert_session`](Self::upsert_session) for the new launcher. Either
+    /// one leaves the other launcher's session alone.
+    pub fn upsert_session_v2(
+        &mut self,
+        account_id: &str,
+        payload: String,
+        name: Option<String>,
+    ) -> UpsertOutcome {
+        self.upsert(account_id, name, |account| {
+            account.session_v2 = Some(payload);
+            account.undecryptable_raw_v2 = None;
+        })
+    }
+
+    fn upsert(
+        &mut self,
+        account_id: &str,
+        log_name: Option<String>,
+        set_session: impl FnOnce(&mut EpicAccount),
+    ) -> UpsertOutcome {
         let now = now_secs();
         // Saving an account is an explicit decision to keep it — lift any
         // removal tombstone.
@@ -227,10 +273,9 @@ impl AccountStore {
             .iter_mut()
             .find(|a| a.account_id.eq_ignore_ascii_case(account_id))
         {
-            existing.remember_me_data = data;
+            set_session(existing);
             existing.saved_at = now;
             existing.stale = false;
-            existing.undecryptable_raw = None;
             if !existing.display_name_is_custom {
                 if let Some(name) = log_name {
                     existing.display_name = name;
@@ -239,16 +284,20 @@ impl AccountStore {
             UpsertOutcome::Updated
         } else {
             let display_name = log_name.unwrap_or_else(|| fallback_name(account_id));
-            self.accounts.push(EpicAccount {
+            let mut account = EpicAccount {
                 account_id: account_id.to_string(),
                 display_name,
                 display_name_is_custom: false,
-                remember_me_data: data,
+                remember_me_data: String::new(),
+                session_v2: None,
                 saved_at: now,
                 last_used: None,
                 stale: false,
                 undecryptable_raw: None,
-            });
+                undecryptable_raw_v2: None,
+            };
+            set_session(&mut account);
+            self.accounts.push(account);
             UpsertOutcome::Added
         }
     }
@@ -381,13 +430,15 @@ const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
 /// per-user DPAPI key. Changing it invalidates every stored blob.
 const ENTROPY: &[u8] = b"epic-quick-switch:v1";
 
-fn entropy_blob() -> DataBlob {
-    DataBlob { cb_data: ENTROPY.len() as u32, pb_data: ENTROPY.as_ptr() as *mut u8 }
+fn blob_of(bytes: &[u8]) -> DataBlob {
+    DataBlob { cb_data: bytes.len() as u32, pb_data: bytes.as_ptr() as *mut u8 }
 }
 
-fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
-    let input = DataBlob { cb_data: plain.len() as u32, pb_data: plain.as_ptr() as *mut u8 };
-    let entropy = entropy_blob();
+/// `entropy` is [`ENTROPY`] for our own blobs, `None` for the launcher's.
+pub(crate) fn dpapi_protect(plain: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let input = blob_of(plain);
+    let entropy = entropy.map(blob_of);
+    let entropy_ptr = entropy.as_ref().map_or(std::ptr::null(), |e| e as *const DataBlob);
     let mut output = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
     // SAFETY: all blobs point at live buffers for the duration of the call;
     // on success the output buffer is copied out and freed via LocalFree.
@@ -395,7 +446,7 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
         CryptProtectData(
             &input,
             std::ptr::null(),
-            &entropy,
+            entropy_ptr,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -411,16 +462,17 @@ fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
-    let input = DataBlob { cb_data: cipher.len() as u32, pb_data: cipher.as_ptr() as *mut u8 };
-    let entropy = entropy_blob();
+pub(crate) fn dpapi_unprotect(cipher: &[u8], entropy: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let input = blob_of(cipher);
+    let entropy = entropy.map(blob_of);
+    let entropy_ptr = entropy.as_ref().map_or(std::ptr::null(), |e| e as *const DataBlob);
     let mut output = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
     // SAFETY: see dpapi_protect.
     let ok = unsafe {
         CryptUnprotectData(
             &input,
             std::ptr::null_mut(),
-            &entropy,
+            entropy_ptr,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -441,7 +493,7 @@ fn wrap_data(plain: &str) -> Result<String, String> {
     if plain.is_empty() {
         return Ok(String::new());
     }
-    let cipher = dpapi_protect(plain.as_bytes())?;
+    let cipher = dpapi_protect(plain.as_bytes(), Some(ENTROPY))?;
     Ok(format!("{DPAPI_PREFIX}{}", base64::engine::general_purpose::STANDARD.encode(cipher)))
 }
 
@@ -453,7 +505,7 @@ fn unwrap_data(stored: &str) -> Result<String, String> {
     let cipher = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|e| format!("invalid base64 in store: {e}"))?;
-    let plain = dpapi_unprotect(&cipher)?;
+    let plain = dpapi_unprotect(&cipher, Some(ENTROPY))?;
     String::from_utf8(plain).map_err(|e| format!("invalid UTF-8 in store blob: {e}"))
 }
 
@@ -518,6 +570,43 @@ mod tests {
         store.accounts[0].display_name_is_custom = true;
         store.upsert_session("abc", "three".into(), Some("LogName".into()));
         assert_eq!(store.get("abc").unwrap().display_name, "MyName");
+    }
+
+    #[test]
+    fn sessions_of_both_launchers_are_kept_side_by_side() {
+        let (dir, mut store) = temp_store();
+        store.upsert_session("abc", "old".into(), Some("Benny".into()));
+        store.mark_stale("abc");
+        store.upsert_session_v2("ABC", "NEWSECRET".into(), None);
+        assert!(!store.get("abc").unwrap().stale);
+        store.save().expect("save");
+
+        let path = dir.path().join(STORE_FILE);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("NEWSECRET"));
+        let mut store = AccountStore::load_from(path);
+        store.upsert_session("abc", "old2".into(), None);
+        let account = store.get("abc").unwrap();
+        assert_eq!(account.session_v2.as_deref(), Some("NEWSECRET"));
+        assert_eq!(account.remember_me_data, "old2");
+        assert_eq!(account.display_name, "Benny");
+    }
+
+    #[test]
+    fn undecryptable_v2_session_survives_an_unrelated_save() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(STORE_FILE);
+        // The second entry predates the field and must load as well.
+        let file = r#"{"version":1,"accounts":[
+            {"accountId":"bad","displayName":"Bad","rememberMeData":"","sessionV2":"dpapi:AAAA","savedAt":1},
+            {"accountId":"old","displayName":"Old","rememberMeData":"plain","savedAt":2}
+        ]}"#;
+        std::fs::write(&path, file).expect("write");
+        let mut store = AccountStore::load_from(path.clone());
+        assert!(store.get("bad").unwrap().session_v2.is_none());
+        assert!(store.get("old").unwrap().session_v2.is_none());
+        store.touch_last_used("old");
+        store.save().expect("save");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("dpapi:AAAA"));
     }
 
     #[test]
@@ -631,10 +720,12 @@ mod tests {
             display_name: "Benny".into(),
             display_name_is_custom: false,
             remember_me_data: "SUPERSECRET".into(),
+            session_v2: Some("SUPERSECRET".into()),
             saved_at: 0,
             last_used: None,
             stale: false,
             undecryptable_raw: None,
+            undecryptable_raw_v2: None,
         };
         let debug = format!("{account:?}");
         assert!(!debug.contains("SUPERSECRET"));

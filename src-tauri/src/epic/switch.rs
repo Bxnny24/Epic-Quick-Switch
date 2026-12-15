@@ -12,6 +12,9 @@
 //!      with the restored token, no password prompt. If it was started via a
 //!      Steam shortcut, it is relaunched through Steam (`steam::`).
 //!
+//! The new launcher goes through the same steps with the session parts described
+//! in `v2` (see [`switch_v2`]); it has no registry identity to maintain.
+//!
 //! Saving (`save_current`) does NOT kill the launcher: reads are safe while
 //! it runs, and the on-disk token is current from the moment of login.
 
@@ -25,7 +28,8 @@ use sysinfo::System;
 use tauri::AppHandle;
 
 use crate::epic::accounts::SessionState;
-use crate::epic::{accounts, ini, logs, paths, registry, steam, store};
+use crate::epic::paths::Generation;
+use crate::epic::{accounts, ini, logs, paths, registry, steam, store, v2};
 
 /// How long to wait for the launcher to disappear after the force-kill. Epic
 /// tears down several helper processes, so this is longer than Steam's.
@@ -62,6 +66,8 @@ pub enum SaveError {
     /// No account ID in the registry (e.g. the launcher is still starting up
     /// right after a switch — logs are deliberately NOT used as a fallback).
     NoAccountId,
+    /// The new launcher's session is incomplete or in an unknown format.
+    SessionUnreadable(String),
     /// The snapshot store could not be written.
     Store(String),
 }
@@ -78,6 +84,12 @@ pub enum SwitchError {
     /// The snapshot was marked stale after Epic rejected it — switching would
     /// only log the user out, so it is refused until re-saved.
     SnapshotStale,
+    /// No usable session for the new launcher: the user has to log in to this
+    /// account there once. Nothing was touched.
+    LoginRequired,
+    /// The new launcher's live session is incomplete or in an unknown format,
+    /// so it could not be saved before switching away from it.
+    SessionUnreadable(String),
     LauncherNotFound,
     /// No launcher config found (never run / not installed).
     ConfigNotFound,
@@ -117,6 +129,17 @@ pub struct SavedAccount {
 /// the launcher, so it works while the launcher is running.
 pub fn save_current(app: &AppHandle) -> Result<SavedAccount, SaveError> {
     let _guard = store::lock();
+    if paths::generation() == Generation::V2 {
+        let session = v2::open()
+            .ok_or(SaveError::NoLauncherData)?
+            .read_stable()
+            .map_err(SaveError::SessionUnreadable)?
+            .ok_or(SaveError::NoSession)?;
+        let mut store = store::AccountStore::load(app);
+        store.upsert_session_v2(&session.account_id, session.payload, session.display_name);
+        store.save().map_err(SaveError::Store)?;
+        return Ok(saved_account(&store, session.account_id));
+    }
     let location = paths::resolve_ini().map_err(|_| SaveError::NoLauncherData)?;
     let file = ini::load(&location.primary).map_err(|_| SaveError::NoLauncherData)?;
     let remember = ini::read_remember_me(&file).ok_or(SaveError::NoSession)?;
@@ -140,11 +163,15 @@ pub fn save_current(app: &AppHandle) -> Result<SavedAccount, SaveError> {
     store.upsert_session(&account_id, data, log_name);
     store.save().map_err(SaveError::Store)?;
 
+    Ok(saved_account(&store, account_id))
+}
+
+fn saved_account(store: &store::AccountStore, account_id: String) -> SavedAccount {
     let display_name = store
         .get(&account_id)
         .map(|a| a.display_name.clone())
         .unwrap_or_default();
-    Ok(SavedAccount { account_id, display_name })
+    SavedAccount { account_id, display_name }
 }
 
 /// Silent best-effort capture of the current session for the tray's session
@@ -163,6 +190,22 @@ pub fn auto_capture(app: &AppHandle) -> bool {
     // Same lock as switching/saving: a capture can never observe a switch's
     // intermediate ini/registry state.
     let _guard = store::lock();
+
+    if paths::generation() == Generation::V2 {
+        let Some(Ok(Some(session))) = v2::open().map(|v2| v2.read_stable()) else {
+            return false;
+        };
+        let mut store = store::AccountStore::load(app);
+        // Same two rules as below: removed stays removed, unchanged is a no-op.
+        let unchanged = store
+            .get(&session.account_id)
+            .is_some_and(|a| a.session_v2.as_ref() == Some(&session.payload));
+        if unchanged || store.is_removed(&session.account_id) {
+            return false;
+        }
+        store.upsert_session_v2(&session.account_id, session.payload, session.display_name);
+        return store.save().is_ok();
+    }
 
     let Ok(location) = paths::resolve_ini() else {
         return false;
@@ -220,6 +263,9 @@ pub fn switch_account(app: &AppHandle, account_id: &str) -> Result<SwitchOutcome
         .get(account_id)
         .cloned()
         .ok_or(SwitchError::AccountMissing)?;
+    if paths::generation() == Generation::V2 {
+        return switch_v2(&mut store, &target);
+    }
     if target.remember_me_data.len() <= ini::MIN_DATA_LEN {
         return Err(SwitchError::SnapshotInvalid);
     }
@@ -335,12 +381,86 @@ pub fn switch_account(app: &AppHandle, account_id: &str) -> Result<SwitchOutcome
     Ok(SwitchOutcome::Switched)
 }
 
+/// [`switch_account`] for the new launcher. The caller holds the store lock.
+fn switch_v2(
+    store: &mut store::AccountStore,
+    target: &store::EpicAccount,
+) -> Result<SwitchOutcome, SwitchError> {
+    // Everything that can be refused is refused before the launcher is touched.
+    let payload = match &target.session_v2 {
+        Some(payload) if !target.stale => payload,
+        _ => return Err(SwitchError::LoginRequired),
+    };
+    v2::check(payload, &target.account_id).map_err(|_| SwitchError::LoginRequired)?;
+    let v2 = v2::open().ok_or(SwitchError::ConfigNotFound)?;
+    let exe = paths::launcher_exe().ok_or(SwitchError::LauncherNotFound)?;
+    let was_running = is_launcher_running().map_err(SwitchError::CheckFailed)?;
+    let live = v2.read_stable().map_err(SwitchError::SessionUnreadable)?;
+    if was_running && live.is_some_and(|s| s.account_id.eq_ignore_ascii_case(&target.account_id)) {
+        store.touch_last_used(&target.account_id);
+        let _ = store.save();
+        return Ok(SwitchOutcome::AlreadyActive);
+    }
+
+    let steam_launch = steam::detect_launch();
+    if was_running {
+        // Only the main process: its children exit with it, and the updater
+        // and installer next to it must never be interrupted.
+        let _ = silent_command("taskkill").args(["/F", "/IM", LAUNCHER_PROCESSES[0]]).output();
+        confirm_launcher_gone().map_err(|_| SwitchError::KillTimeout)?;
+        thread::sleep(SETTLE_DELAY);
+    }
+
+    let swapped = swap_v2(&v2, store, target, payload);
+    // A failed swap left the old session in place, so bring the launcher back.
+    let relaunched = if swapped.is_ok() || was_running {
+        relaunch_launcher(&exe, steam_launch)
+    } else {
+        Ok(())
+    };
+    swapped?;
+    relaunched.map_err(SwitchError::Relaunch)?;
+
+    store.touch_last_used(&target.account_id);
+    let _ = store.save();
+    Ok(SwitchOutcome::Switched)
+}
+
+/// Save the outgoing session, then put the target's in place.
+fn swap_v2<C: v2::CredentialStore>(
+    v2: &v2::V2<C>,
+    store: &mut store::AccountStore,
+    target: &store::EpicAccount,
+    payload: &str,
+) -> Result<(), SwitchError> {
+    if let Some(outgoing) = v2.read().map_err(SwitchError::SessionUnreadable)? {
+        let is_target = outgoing.account_id.eq_ignore_ascii_case(&target.account_id);
+        // Explicitly removed accounts are not captured again.
+        if !store.is_removed(&outgoing.account_id) {
+            store.upsert_session_v2(
+                &outgoing.account_id,
+                outgoing.payload,
+                outgoing.display_name,
+            );
+            store.save().map_err(SwitchError::StoreSave)?;
+        }
+        // The launcher was merely closed. Its own session is newer than ours.
+        if is_target {
+            return Ok(());
+        }
+    }
+    v2.restore(payload).map_err(SwitchError::IniWrite)
+}
+
 /// Whether the launcher rejected the token just restored for `expected_id`
 /// (used by the tray's post-switch check ~20s after a switch). A logged-out
 /// live session only counts when the registry identity still names the account
 /// we switched to — otherwise a newer switch or a manual logout is being
-/// misattributed to this one.
+/// misattributed to this one. The new launcher has no such second witness.
 pub fn session_rejected(expected_id: &str) -> bool {
+    if paths::generation() == Generation::V2 {
+        return matches!(accounts::live_session(), SessionState::LoggedOut);
+    }
     matches!(accounts::live_session(), SessionState::LoggedOut)
         && registry::account_id().is_some_and(|id| id.eq_ignore_ascii_case(expected_id))
 }
@@ -435,7 +555,10 @@ pub fn is_launcher_running() -> Result<bool, String> {
 fn kill_launcher(exe: &Path) -> Result<(), String> {
     kill_launcher_images();
     kill_scoped_processes(exe);
+    confirm_launcher_gone()
+}
 
+fn confirm_launcher_gone() -> Result<(), String> {
     let start = Instant::now();
     while start.elapsed() < KILL_CONFIRM_TIMEOUT {
         // Treat a check failure as "still running" so a broken tasklist falls
@@ -484,5 +607,73 @@ fn kill_scoped_processes(launcher_exe: &Path) {
         if under_launcher || under_eos {
             let _ = process.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::epic::store::AccountStore;
+    use crate::epic::v2::tests::{live, login, setup, A, B};
+
+    /// A saved, B logged in: the state right before switching B -> A.
+    fn saved_a_live_b() -> (tempfile::TempDir, v2::V2<v2::tests::Fake>, AccountStore) {
+        let (dir, v2) = setup();
+        let mut store = AccountStore::load_from(dir.path().join("accounts.json"));
+        login(&v2, A, "Anna");
+        store.upsert_session_v2(A, live(&v2).payload, None);
+        login(&v2, B, "Bert");
+        (dir, v2, store)
+    }
+
+    fn swap(
+        v2: &v2::V2<v2::tests::Fake>,
+        store: &mut AccountStore,
+        id: &str,
+    ) -> Result<(), SwitchError> {
+        let target = store.get(id).cloned().expect("saved");
+        swap_v2(v2, store, &target, target.session_v2.as_deref().expect("session"))
+    }
+
+    #[test]
+    fn swap_saves_the_outgoing_account_and_can_go_back() {
+        let (dir, v2, mut store) = saved_a_live_b();
+        let b = live(&v2).payload;
+        swap(&v2, &mut store, A).expect("to A");
+        assert_eq!(live(&v2).account_id, A);
+
+        // The never-saved account B is on disk, with its name.
+        let mut store = AccountStore::load_from(dir.path().join("accounts.json"));
+        assert_eq!(store.get(B).expect("B").display_name, "Bert");
+        swap(&v2, &mut store, B).expect("back to B");
+        assert!(live(&v2).payload == b);
+    }
+
+    #[test]
+    fn swap_keeps_the_newer_live_session_of_the_target() {
+        let (_dir, v2, mut store) = saved_a_live_b();
+        login(&v2, A, "Anna, newer token");
+        let newer = live(&v2).payload;
+        swap(&v2, &mut store, A).expect("swap");
+        assert!(live(&v2).payload == newer);
+        assert!(store.get(A).unwrap().session_v2.as_ref() == Some(&newer));
+    }
+
+    #[test]
+    fn swap_does_not_bring_back_a_removed_account() {
+        let (_dir, v2, mut store) = saved_a_live_b();
+        store.upsert_session_v2(B, live(&v2).payload, None);
+        store.remove(B);
+        swap(&v2, &mut store, A).expect("swap");
+        assert!(store.get(B).is_none());
+    }
+
+    #[test]
+    fn swap_changes_nothing_if_the_outgoing_session_cannot_be_saved() {
+        let (dir, v2, mut store) = saved_a_live_b();
+        // A directory where the store's temp file goes makes saving fail.
+        std::fs::create_dir(dir.path().join("accounts.json.tmp")).unwrap();
+        assert!(matches!(swap(&v2, &mut store, A), Err(SwitchError::StoreSave(_))));
+        assert_eq!(live(&v2).account_id, B);
     }
 }
