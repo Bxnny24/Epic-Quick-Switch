@@ -38,11 +38,17 @@ window to open.
    because the app isn't code-signed yet — click **More info → Run anyway**.
 2. A new icon appears in your **system tray** (bottom-right; you may need the `^`
    arrow to reveal hidden icons).
-3. **Add your first account:** log in to the Epic Games Launcher with
-   **"Remember me" ticked**, then click **"Save current account"** in the tray menu.
-4. **Repeat for each account:** log out in the launcher, log in with the next
-   account (Remember me on), and save it too.
+3. **Add your first account:** log in to the Epic Games Launcher. The account is
+   saved automatically a few seconds later.
+4. **Repeat for each account:** choose **"Switch account"** in the launcher and log
+   in with the next one.
 5. From now on, **click an account in the tray menu to switch**. Done.
+
+A **⚠** next to an account means it has to be logged in to the launcher once more.
+Click it to see how.
+
+> Using the old Epic launcher? Tick **"Remember me"** when logging in, and log out to
+> change accounts.
 
 > Tip: drag the tray icon out of the `^` overflow so it's always visible.
 
@@ -51,24 +57,25 @@ window to open.
 ## Good to know
 
 - **Windows only.**
-- Epic's launcher remembers only **one login at a time** — that's why this app
-  keeps its own snapshot of each account's session (see below) and why every
-  account must be logged in once with **"Remember me"** before it can be saved.
+- **Works with the new Epic Games Launcher** and still with the old one. Logins saved
+  with the old launcher can't be carried over: your accounts stay in the list with a
+  ⚠ until you have logged in to each of them once in the new launcher.
+- This app keeps its **own snapshot of each account's session** (see below), so
+  every account must be logged in once before you can switch to it.
 - Switching **closes and reopens the Epic Games Launcher** (running games keep
   running).
 - Epic **sessions expire** after a while or when Epic invalidates them. If a
-  switch lands on the login screen, just log in once more (Remember me on) and
-  click **"Save current account"** again — the entry is refreshed. The app also
+  switch lands on the login screen, just log in once more and the entry is
+  refreshed. The app also
   re-snapshots the account you're switching *away from* on every switch, which
   keeps tokens fresh automatically.
-- Account **names** come from the launcher's logs and are only available after a
-  game was started once; until then the account shows as `Account <id>`. While
-  the app is running it picks the name up shortly after that game start, and the
-  same way it follows a changed Epic display name.
+- With the old launcher, account **names** are only available after a game was
+  started once; until then the account shows as `Account <id>`. While the app is
+  running it picks the name up shortly after that game start, and the same way
+  it follows a changed Epic display name.
 - **Security:** the saved session tokens are stored in
   `%AppData%\epic-quick-switch\accounts.json`, encrypted with Windows DPAPI so
-  they are only readable by your Windows user on this machine. (Epic's own
-  launcher stores the very same token unencrypted in your profile.)
+  they are only readable by your Windows user on this machine.
 
 ---
 

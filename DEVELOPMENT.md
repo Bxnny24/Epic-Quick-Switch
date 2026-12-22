@@ -6,6 +6,13 @@ there is no application window; the entire UI is a native tray menu built in Rus
 
 ## How account switching works
 
+Epic replaced its launcher with a rewrite in 2026. Both are supported, and
+`paths::generation()` decides for every action which one is in use: the exe behind
+the `com.epicgames.launcher` protocol handler, plus whether
+`%LocalAppData%\com.epicgames.eglv2\auth` exists.
+
+### Old launcher
+
 Unlike Steam, Epic's launcher keeps only **one** login session at a time: the
 `[RememberMe]` token in
 `%LocalAppData%\EpicGamesLauncher\Saved\Config\WindowsEditor\GameUserSettings.ini`
@@ -21,12 +28,39 @@ The app therefore keeps its own store of session snapshots. A switch:
    atomic) and its `AccountId` into the registry,
 4. relaunches the launcher with `-silent`.
 
+### New launcher
+
+The session consists of three parts that are only ever read and written together
+(`v2.rs`):
+
+- the Windows credential `credentials.com.epicgames.eglv2.prod` (refresh token),
+- the `prod` entry in `auth\auth.json` (account name, and the sealed refresh token
+  if it is too big for the Credential Manager),
+- `auth\access-token-prod.dpapi` (access token and the account ID, sealed with
+  DPAPI without extra entropy).
+
+A switch follows the same steps as above, with these differences:
+
+- Only `EpicGamesLauncher.exe` is killed. Its children exit with it, and the
+  updater and installer next to it must not be interrupted.
+- If a part is missing or has an unknown format, nothing is saved or switched. If
+  writing fails halfway, the previous session is put back.
+- The account ID comes from the access token only. The launcher no longer maintains
+  the registry value.
+- Epic's own files for its account list (`retained-*`) and the launcher settings are
+  never touched.
+
+Sessions of the old launcher cannot be converted. `accounts.json` keeps both side by
+side (`rememberMeData`, `sessionV2`), and accounts without a session for the launcher
+in use get a ⚠ in the menu.
+
 **No admin rights required** — everything is `HKCU` and per-user files.
 
 Constraints:
 
 - Windows only.
-- Accounts must be logged in once with **"Remember me"** before they can be saved.
+- Accounts must be logged in once (old launcher: with **"Remember me"**) before they
+  can be saved.
 - Switching closes and reopens the launcher.
 - Session tokens can expire server-side; the app detects this after a switch,
   marks the account, and asks the user to re-login + re-save.
@@ -36,7 +70,8 @@ Constraints:
 - `src-tauri/src/` — Rust backend (the whole app):
   - `epic/` — Epic integration:
     - `ini.rs` — encoding-preserving `[RememberMe]` editor (UTF-8/UTF-16 LE)
-    - `paths.rs` — session-ini/log/launcher-exe discovery
+    - `paths.rs` — launcher generation, session-ini/log/launcher-exe discovery
+    - `v2.rs` — session of the new launcher (credential, `auth.json`, access token)
     - `registry.rs` — `AccountId` + protocol-handler lookup (`HKCU` writes only)
     - `logs.rs` — username extraction from launcher logs
     - `store.rs` — `accounts.json` snapshot store (DPAPI-wrapped tokens)

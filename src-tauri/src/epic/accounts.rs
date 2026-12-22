@@ -3,7 +3,8 @@
 use serde::Serialize;
 use tauri::AppHandle;
 
-use crate::epic::{ini, logs, paths, registry, store};
+use crate::epic::paths::Generation;
+use crate::epic::{ini, logs, paths, registry, store, v2};
 
 /// An account as presented to the UI. Field names are camelCase in JSON.
 /// Deliberately does NOT carry the session token, so it can never leak into
@@ -17,15 +18,17 @@ pub struct Account {
     pub last_used: Option<u64>,
     /// True if this account owns the launcher's current live session.
     pub is_current: bool,
-    /// True if the last switch revealed an expired/rejected token.
-    pub stale: bool,
+    /// Switching cannot work until the user logs in to this account again:
+    /// Epic rejected the saved session, or there is none for the launcher in
+    /// use (accounts saved before Epic replaced its launcher).
+    pub needs_login: bool,
 }
 
 /// The machine's live Epic session, read-only (safe with the launcher open).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionState {
-    /// A valid `[RememberMe]` token exists. `account_id` comes from the
-    /// registry and can be `None` if the key is missing.
+    /// A session exists. `account_id` is `None` if its owner is unknown (no
+    /// registry key, or a new-launcher session we cannot fully read).
     LoggedIn { account_id: Option<String> },
     /// The ini exists but holds no usable session (logged out).
     LoggedOut,
@@ -34,6 +37,14 @@ pub enum SessionState {
 }
 
 pub fn live_session() -> SessionState {
+    if paths::generation() == Generation::V2 {
+        return match v2::open().map(|v2| v2.read()) {
+            None => SessionState::NoLauncherData,
+            Some(Ok(None)) => SessionState::LoggedOut,
+            Some(Ok(Some(s))) => SessionState::LoggedIn { account_id: Some(s.account_id) },
+            Some(Err(_)) => SessionState::LoggedIn { account_id: None },
+        };
+    }
     let Ok(location) = paths::resolve_ini() else {
         return SessionState::NoLauncherData;
     };
@@ -53,6 +64,7 @@ pub fn live_session() -> SessionState {
 /// logout, so it only counts while the session ini says "logged in".
 pub fn list_accounts(app: &AppHandle) -> Result<Vec<Account>, String> {
     let store = store::AccountStore::load(app);
+    let generation = paths::generation();
 
     let current_id = match live_session() {
         SessionState::LoggedIn { account_id: Some(id) } => Some(id.to_lowercase()),
@@ -68,7 +80,11 @@ pub fn list_accounts(app: &AppHandle) -> Result<Vec<Account>, String> {
             saved_at: a.saved_at,
             last_used: a.last_used,
             is_current: current_id.as_deref() == Some(a.account_id.to_lowercase().as_str()),
-            stale: a.stale,
+            needs_login: a.stale
+                || match generation {
+                    Generation::V1 => a.remember_me_data.len() <= ini::MIN_DATA_LEN,
+                    Generation::V2 => a.session_v2.is_none(),
+                },
         })
         .collect();
 
@@ -86,7 +102,12 @@ pub fn list_accounts(app: &AppHandle) -> Result<Vec<Account>, String> {
 /// writes the account's current Epic name there without touching the session,
 /// so neither a switch nor the auto-capture would notice it on its own.
 /// Changes names only, never tokens. Returns `true` when the store changed.
+/// Old launcher only: the rewrite keeps the name in its own login data, which
+/// a capture reads directly.
 pub fn refresh_names(app: &AppHandle) -> bool {
+    if paths::generation() == Generation::V2 {
+        return false;
+    }
     // Read the logs before locking: the scan must not delay a switch.
     let names = logs::latest_names();
     if names.is_empty() {
@@ -100,7 +121,12 @@ pub fn refresh_names(app: &AppHandle) -> bool {
 /// Cheap composite key for the tray watcher: the registry account ID plus the
 /// session ini's modification time and size. Any external switch, login or
 /// logout changes it without hashing the multi-KB token every tick.
+///
+/// The new launcher does not maintain the registry id; its files are enough.
 pub fn watch_key() -> String {
+    if paths::generation() == Generation::V2 {
+        return v2::stamp();
+    }
     let id = registry::account_id().unwrap_or_default().to_lowercase();
     let ini_stamp = paths::resolve_ini()
         .ok()
