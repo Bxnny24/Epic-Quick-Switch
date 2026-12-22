@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="1024" height="1024">
+  <title>Epic Quick Switch</title>
+  <!-- A person whose body is a toggle switch: head, pill, knob. -->
+  <circle cx="128" cy="62" r="50" fill="#9a9aa2"/>
+  <rect x="8" y="128" width="240" height="112" rx="56" fill="#9a9aa2"/>
+  <circle cx="192" cy="184" r="40" fill="#2b2b31"/>
+</svg>
