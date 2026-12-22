@@ -4,7 +4,7 @@ use serde::Serialize;
 use tauri::AppHandle;
 
 use crate::epic::paths::Generation;
-use crate::epic::{ini, paths, registry, store, v2};
+use crate::epic::{ini, logs, paths, registry, store, v2};
 
 /// An account as presented to the UI. Field names are camelCase in JSON.
 /// Deliberately does NOT carry the session token, so it can never leak into
@@ -96,6 +96,26 @@ pub fn list_accounts(app: &AppHandle) -> Result<Vec<Account>, String> {
     });
 
     Ok(accounts)
+}
+
+/// Fill in or update display names from the launcher logs. A game launch
+/// writes the account's current Epic name there without touching the session,
+/// so neither a switch nor the auto-capture would notice it on its own.
+/// Changes names only, never tokens. Returns `true` when the store changed.
+/// Old launcher only: the rewrite keeps the name in its own login data, which
+/// a capture reads directly.
+pub fn refresh_names(app: &AppHandle) -> bool {
+    if paths::generation() == Generation::V2 {
+        return false;
+    }
+    // Read the logs before locking: the scan must not delay a switch.
+    let names = logs::latest_names();
+    if names.is_empty() {
+        return false;
+    }
+    let _guard = store::lock();
+    let mut store = store::AccountStore::load(app);
+    store.refresh_log_names(&names) && store.save().is_ok()
 }
 
 /// Cheap composite key for the tray watcher: the registry account ID plus the
