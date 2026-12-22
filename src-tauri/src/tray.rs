@@ -13,6 +13,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 
+use crate::epic::paths::{self, Generation};
 use crate::epic::{self, icon, store, switch, Account};
 use crate::{i18n, settings};
 
@@ -51,13 +52,30 @@ impl Drop for SwitchInProgressGuard {
     }
 }
 
+/// How to get a working session for `name` in the new launcher.
+fn login_hint(app: &AppHandle, l: &i18n::Labels, name: &str) -> String {
+    let next = if settings::auto_capture(app) {
+        l.login_then_automatic
+    } else {
+        l.login_then_save
+    };
+    format!("{}\n\n{next}", i18n::with_name(l.login_needed, name))
+}
+
 /// Localized dialog body for a failed switch; technical detail appended.
-fn switch_error_message(l: &i18n::Labels, error: &switch::SwitchError) -> String {
+fn switch_error_message(
+    app: &AppHandle,
+    l: &i18n::Labels,
+    error: &switch::SwitchError,
+    name: &str,
+) -> String {
     use switch::SwitchError::*;
     match error {
         AccountMissing => l.err_account_missing.to_string(),
         SnapshotInvalid => l.err_snapshot_invalid.to_string(),
         SnapshotStale => l.err_snapshot_stale.to_string(),
+        LoginRequired => login_hint(app, l, name),
+        SessionUnreadable(detail) => format!("{}\n\n{detail}", l.err_session_unreadable),
         LauncherNotFound => l.err_launcher_not_found.to_string(),
         ConfigNotFound => l.err_no_launcher_data.to_string(),
         CheckFailed(detail) => format!("{}\n\n{detail}", l.err_check_failed),
@@ -147,8 +165,10 @@ fn build_menu(app: &AppHandle, accounts: &[Account]) -> tauri::Result<Menu<Wry>>
             if account.is_current {
                 label = format!("{label}  •  {}", l.active);
             }
-            if account.stale {
-                label = format!("{label}  ({})", l.expired);
+            if account.needs_login {
+                // Menu items have one icon slot (the badge) and no tooltip, so
+                // the sign is part of the label; a click explains it.
+                label = format!("{label}  \u{26A0}");
             }
             let item = IconMenuItem::with_id(
                 app,
@@ -390,7 +410,9 @@ fn start_session_watcher(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let mut last = epic::accounts::watch_key();
-        let mut capture_pending = false;
+        // Also capture once after startup: the user may have logged in to
+        // another account while this app was not running.
+        let mut capture_pending = true;
         loop {
             std::thread::sleep(WATCH_INTERVAL);
             let now = epic::accounts::watch_key();
@@ -521,7 +543,13 @@ fn switch_to(app: &AppHandle, account_id: String) {
         };
         drop(guard);
         if let Err(error) = result {
-            show_error(l.switch_failed, &switch_error_message(&l, &error));
+            let message = switch_error_message(&app, &l, &error, &display_name(&app, &account));
+            // Expected for accounts marked with the warning sign, not a failure.
+            if matches!(error, switch::SwitchError::LoginRequired) {
+                show_info(l.login_title, &message);
+            } else {
+                show_error(l.switch_failed, &message);
+            }
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || refresh(&handle));
             return;
@@ -559,10 +587,11 @@ fn switch_to(app: &AppHandle, account_id: String) {
                 let _ = store.save();
             }
             let name = display_name(&app, &account);
-            show_error(
-                l.session_expired_title,
-                &i18n::with_name(l.session_expired, &name),
-            );
+            let message = match paths::generation() {
+                Generation::V1 => i18n::with_name(l.session_expired, &name),
+                Generation::V2 => login_hint(&app, &l, &name),
+            };
+            show_error(l.session_expired_title, &message);
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || refresh(&handle));
         }
@@ -581,6 +610,9 @@ fn save_current_clicked(app: &AppHandle) {
                     switch::SaveError::NoLauncherData => l.err_no_launcher_data.to_string(),
                     switch::SaveError::NoSession => l.err_no_session.to_string(),
                     switch::SaveError::NoAccountId => l.err_no_account_id.to_string(),
+                    switch::SaveError::SessionUnreadable(detail) => {
+                        format!("{}\n\n{detail}", l.err_session_unreadable)
+                    }
                     // Localized headline, technical reason as detail line.
                     switch::SaveError::Store(detail) => {
                         format!("{}\n\n{detail}", l.err_store_write)
