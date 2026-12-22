@@ -29,7 +29,9 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 ab_glyph = "0.2"
 tauri-plugin-store = "2.4.3"
 tauri-plugin-autostart = "2.5.1"
-tauri-plugin-updater = "2.10.1"
+# No `zip` feature: releases ship a raw NSIS .exe, so zip extraction is dead code.
+# From 2.11 on, `system-proxy` is a default feature too: add it when upgrading.
+tauri-plugin-updater = { version = "2.10.1", default-features = false, features = ["rustls-tls"] }
 tauri-plugin-process = "2.3.1"
 sys-locale = "0.3.2"
 sysinfo = { version = "0.33", default-features = false, features = ["system"] }
